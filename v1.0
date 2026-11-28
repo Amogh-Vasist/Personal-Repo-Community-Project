@@ -246,3 +246,10 @@ class SpatioTemporalAQIGNN(nn.Module):
         states = [h]
         for layer in self.mp_layers:
             h = h + layer(h, edge_index, edge_attr)
+
+if __name__ == "__main__":
+    if HAS_UI and getattr(st, "runtime", None) and st.runtime.exists():
+        run_streamlit_ui()
+    else:
+        ...
+

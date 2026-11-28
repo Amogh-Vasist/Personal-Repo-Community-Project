@@ -94,7 +94,7 @@ def build_spatial_topology(
             if edge.distance_km <= max_dist_km:
                 candidates.append((edge.distance_km, src, edge))
 
-        candidates.sort(key=lambda item: item[0])
+        candidates.sort(key=lambda item: item)
         for _, src, edge in candidates[:k_neighbors]:
             src.add_edge(dst)
             src_list.append(src.index)
@@ -287,8 +287,8 @@ def explain_node_prediction(
             lbl = "Now (T)"
         temporal_scores[lbl] = round(100.0 * hour_scores[t] / total_hr, 1)
 
-    sorted_stations = dict(sorted(station_contrib.items(), key=lambda x: -x[1]))
-    sorted_features = dict(sorted(feat_scores.items(), key=lambda x: -x[1]))
+    sorted_stations = dict(sorted(station_contrib.items(), key=lambda x: -x))
+    sorted_features = dict(sorted(feat_scores.items(), key=lambda x: -x))
 
     return {
         "target_name": systems[target_idx].name,

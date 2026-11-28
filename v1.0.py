@@ -1,19 +1,13 @@
 import math
 import os
-import sys
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Tuple, Union
 
+import pandas as pd
+import streamlit as st
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-
-try:
-    import pandas as pd
-    import streamlit as st
-    HAS_UI = True
-except ImportError:
-    HAS_UI = False
 
 
 # ==============================================================================
@@ -94,7 +88,7 @@ def build_spatial_topology(
             if edge.distance_km <= max_dist_km:
                 candidates.append((edge.distance_km, src, edge))
 
-        candidates.sort(key=lambda item: item)
+        candidates.sort(key=lambda item: item[0])
         for _, src, edge in candidates[:k_neighbors]:
             src.add_edge(dst)
             src_list.append(src.index)
@@ -287,8 +281,8 @@ def explain_node_prediction(
             lbl = "Now (T)"
         temporal_scores[lbl] = round(100.0 * hour_scores[t] / total_hr, 1)
 
-    sorted_stations = dict(sorted(station_contrib.items(), key=lambda x: -x))
-    sorted_features = dict(sorted(feat_scores.items(), key=lambda x: -x))
+    sorted_stations = dict(sorted(station_contrib.items(), key=lambda x: -x[1]))
+    sorted_features = dict(sorted(feat_scores.items(), key=lambda x: -x[1]))
 
     return {
         "target_name": systems[target_idx].name,
@@ -311,3 +305,195 @@ def aqi_category(aqi: float) -> str:
     elif aqi <= 400:
         return "Very Poor"
     return "Severe"
+
+
+# ==============================================================================
+# 4. BENGALURU / KARNATAKA AQMS DATASET BUILDER
+# ==============================================================================
+def load_bengaluru_systems_and_windows(num_windows: int = 36, seq_len: int = 6):
+    systems = [
+        System(0, "Peenya (CPCB)", 13.0285, 77.5197, elevation_m=915, is_monitored=True),
+        System(1, "BTM Layout (CPCB)", 12.9166, 77.6101, elevation_m=905, is_monitored=True),
+        System(2, "Silk Board (KSPCB)", 12.9177, 77.6238, elevation_m=895, is_monitored=True),
+        System(3, "Hebbal (KSPCB)", 13.0358, 77.5970, elevation_m=925, is_monitored=True),
+        System(4, "Jayanagar 5th Block (KSPCB)", 12.9250, 77.5838, elevation_m=910, is_monitored=True),
+        System(5, "Whitefield (KSPCB)", 12.9698, 77.7500, elevation_m=885, is_monitored=True),
+        System(6, "Banashankari (Unmonitored)", 12.9255, 77.5468, elevation_m=908, is_monitored=False),
+        System(7, "Indiranagar (Unmonitored)", 12.9784, 77.6408, elevation_m=900, is_monitored=False),
+        System(8, "Yelahanka (Unmonitored)", 13.1007, 77.5963, elevation_m=930, is_monitored=False),
+        System(9, "Electronic City (Unmonitored)", 12.8452, 77.6602, elevation_m=890, is_monitored=False),
+    ]
+
+    edge_index, base_edge_attr = build_spatial_topology(systems, k_neighbors=4, max_dist_km=30.0)
+    N = len(systems)
+    obs_mask = torch.tensor([[1.0 if s.is_monitored else 0.0] for s in systems], dtype=torch.float32)
+
+    static_names = ["Norm_Lat", "Norm_Lon", "Wind_U", "Wind_V", "Temp_C", "Humidity_Pct", "Hour_Sin"]
+    dynamic_names = ["PM2.5", "PM10", "NO2", "O3"]
+
+    lats = torch.tensor([s.lat for s in systems])
+    lons = torch.tensor([s.lon for s in systems])
+    norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
+    norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
+
+    windows = []
+    torch.manual_seed(42)
+    for w in range(num_windows):
+        wind_u = 0.6 + 0.3 * math.sin(w * 0.4)
+        wind_v = -0.6 + 0.2 * math.cos(w * 0.4)
+
+        static_seq = torch.zeros((N, seq_len, 7), dtype=torch.float32)
+        dynamic_seq = torch.zeros((N, seq_len, 4), dtype=torch.float32)
+
+        base_pm25 = torch.tensor([95.0, 62.0, 88.0, 58.0, 55.0, 68.0, 64.0, 60.0, 52.0, 65.0])
+
+        for t in range(seq_len):
+            rush_factor = 1.0 + 0.25 * math.sin((w + t) * 0.5)
+            static_seq[:, t, 0] = norm_lat
+            static_seq[:, t, 1] = norm_lon
+            static_seq[:, t, 2] = wind_u
+            static_seq[:, t, 3] = wind_v
+            static_seq[:, t, 4] = 24.0 + 3.0 * math.cos((w + t) * 0.3)
+            static_seq[:, t, 5] = 65.0 - 8.0 * math.cos((w + t) * 0.3)
+            static_seq[:, t, 6] = math.sin(2 * math.pi * ((w + t) % 24) / 24.0)
+
+            pm25 = base_pm25 * rush_factor + torch.randn(N) * 4.0
+            pm10 = pm25 * 1.45 + torch.randn(N) * 5.0
+            no2 = pm25 * 0.55 + torch.randn(N) * 3.0
+            o3 = 35.0 + 10.0 * math.sin((w + t) * 0.3) + torch.randn(N) * 2.0
+            dynamic_seq[:, t, :] = torch.stack([pm25, pm10, no2, o3], dim=-1).clamp(min=5.0)
+
+        latest_pm25 = dynamic_seq.select(1, seq_len - 1).select(1, 0)
+        latest_pm10 = dynamic_seq.select(1, seq_len - 1).select(1, 1)
+        target_aqi = torch.maximum(latest_pm25 * 1.65, latest_pm10 * 1.0).unsqueeze(-1)
+
+        windows.append({
+            "static_seq": static_seq,
+            "dynamic_seq": dynamic_seq,
+            "obs_mask": obs_mask,
+            "target_aqi": target_aqi,
+        })
+
+    return systems, edge_index, base_edge_attr, windows, static_names, dynamic_names
+
+
+# ==============================================================================
+# 5. TRAINING & SAVING ON 4GB LAPTOP CPU
+# ==============================================================================
+MODEL_PATH = "st_gnn_aqi_weights.pt"
+
+
+def train_model(epochs: int = 25) -> Tuple[SpatioTemporalAQIGNN, list]:
+    torch.set_num_threads(4)
+    systems, edge_index, base_edge_attr, windows, static_names, dynamic_names = load_bengaluru_systems_and_windows()
+
+    cfg = STGNNConfig(static_dim=len(static_names), dynamic_dim=len(dynamic_names))
+    model = SpatioTemporalAQIGNN(cfg)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-4)
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        for win in windows[:-4]:
+            optimizer.zero_grad()
+            valid_mask = win["obs_mask"]
+
+            keep_mask = ((torch.rand_like(valid_mask) > 0.33).float()) * valid_mask
+            if keep_mask.sum() == 0:
+                keep_mask = valid_mask.clone()
+            eval_mask = (valid_mask - keep_mask).bool().squeeze(-1)
+            if eval_mask.sum() == 0:
+                continue
+
+            preds = model(win["static_seq"], win["dynamic_seq"], keep_mask, edge_index, base_edge_attr)
+            loss = F.smooth_l1_loss(preds[eval_mask], win["target_aqi"][eval_mask])
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            total_loss += loss.item()
+
+        if epoch % 5 == 0 or epoch == 1:
+            print(f"Epoch {epoch:02d}/{epochs} | Kriging Loss: {total_loss / max(len(windows) - 4, 1):.3f}")
+
+    torch.save(model.state_dict(), MODEL_PATH)
+    return model, [systems, edge_index, base_edge_attr, windows, static_names, dynamic_names]
+
+
+# ==============================================================================
+# 6. STREAMLIT WEB DASHBOARD
+# ==============================================================================
+def run_streamlit_ui():
+    st.set_page_config(page_title="Spatial-Temporal AQI GNN + XAI", layout="wide")
+    st.title("Bengaluru / Karnataka Spatio-Temporal GNN & Explainable AI")
+    st.caption("Predicting Air Quality Index (AQI) in unmonitored neighborhoods from CPCB / KSPCB stations")
+
+    systems, edge_index, base_edge_attr, windows, static_names, dynamic_names = load_bengaluru_systems_and_windows()
+    cfg = STGNNConfig(static_dim=len(static_names), dynamic_dim=len(dynamic_names))
+    model = SpatioTemporalAQIGNN(cfg)
+
+    if not os.path.exists(MODEL_PATH):
+        with st.spinner("Training lightweight ST-GNN on CPU (takes ~3 seconds)..."):
+            train_model(epochs=25)
+    model.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
+
+    st.sidebar.header("Simulation & Location Controls")
+    unmonitored_indices = [s.index for s in systems if not s.is_monitored]
+    selected_idx = st.sidebar.selectbox(
+        "Select Unmonitored Target Area",
+        options=unmonitored_indices,
+        format_func=lambda idx: systems[idx].name,
+    )
+    win_idx = st.sidebar.slider("Select Historical Time Window", 0, len(windows) - 1, len(windows) - 1)
+    win = windows[win_idx]
+
+    explanation = explain_node_prediction(
+        model, systems, selected_idx,
+        win["static_seq"], win["dynamic_seq"], win["obs_mask"],
+        edge_index, base_edge_attr, static_names, dynamic_names,
+    )
+
+    with torch.no_grad():
+        all_preds = model(win["static_seq"], win["dynamic_seq"], win["obs_mask"], edge_index, base_edge_attr)
+
+    c1, c2, c3 = st.columns(3)
+    pred_val = explanation["predicted_aqi"]
+    c1.metric("Target Area", explanation["target_name"])
+    c2.metric("Predicted AQI", f"{pred_val}", delta=aqi_category(pred_val))
+    c3.metric("Active AQMS Used", f"{sum(s.is_monitored for s in systems)} Stations")
+
+    left_col, right_col = st.columns([1.1, 1.0])
+
+    with left_col:
+        st.subheader("Spatial Network Map (CPCB/KSPCB + Predicted Areas)")
+        map_rows = []
+        for s in systems:
+            if s.is_monitored:
+                aqi_val = float(win["target_aqi"][s.index, 0].item())
+                sys_type = "Monitored AQMS"
+            else:
+                aqi_val = float(all_preds[s.index, 0].item())
+                sys_type = "Predicted (Unmonitored)"
+            map_rows.append({
+                "name": s.name,
+                "lat": s.lat,
+                "lon": s.lon,
+                "Type": sys_type,
+                "AQI": round(aqi_val, 1),
+            })
+        map_df = pd.DataFrame(map_rows)
+        st.map(map_df, latitude="lat", longitude="lon", size=120)
+        st.dataframe(map_df[["name", "Type", "AQI"]], use_container_width=True, hide_index=True)
+
+    with right_col:
+        st.subheader(f"Explainable AI (Why {explanation['target_name']} = {pred_val} AQI?)")
+        st.markdown("**1. Spatial Attribution (Which CPCB/KSPCB Station Drove This?)**")
+        st.bar_chart(pd.Series(explanation["station_attribution_pct"]))
+
+        st.markdown("**2. Feature Attribution (Which Weather / Pollutant Mattered Most?)**")
+        st.bar_chart(pd.Series(explanation["feature_attribution_pct"]))
+
+        st.markdown("**3. Temporal Attribution (Which Past Hour Mattered Most?)**")
+        st.bar_chart(pd.Series(explanation["temporal_attribution_pct"]))
+
+
+run_streamlit_ui()

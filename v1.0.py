@@ -116,11 +116,11 @@ def compute_wind_aligned_edges(
     edge_index: torch.Tensor,
     latest_static_x: torch.Tensor,
 ) -> torch.Tensor:
-    src = edge_index[0]
+    src = edge_index.select(0, 0)
     wind_u = latest_static_x[src, 2]
     wind_v = latest_static_x[src, 3]
-    sin_b = base_edge_attr[:, 1]
-    cos_b = base_edge_attr[:, 2]
+    sin_b = base_edge_attr.select(1, 1)
+    cos_b = base_edge_attr.select(1, 2)
 
     advection = (wind_u * sin_b + wind_v * cos_b).unsqueeze(-1)
     return torch.cat([base_edge_attr, advection], dim=-1)
@@ -161,7 +161,7 @@ class EdgeConditionedMPNNLayer(nn.Module):
 
     def forward(self, h: torch.Tensor, edge_index: torch.Tensor, edge_attr: torch.Tensor) -> torch.Tensor:
         N, D = h.shape
-        src, dst = edge_index[0], edge_index[1]
+        src, dst = edge_index.unbind(0)
 
         e_emb = self.edge_mlp(edge_attr)
         messages = self.msg_mlp(torch.cat([h[src], h[dst], e_emb], dim=-1))
@@ -219,7 +219,8 @@ class SpatioTemporalAQIGNN(nn.Module):
         _, h_last = self.gru(seq_in)
         h = self.temporal_norm(h_last.squeeze(0))
 
-        edge_attr = compute_wind_aligned_edges(base_edge_attr, edge_index, static_seq[:, -1, :])
+        latest_static = static_seq.select(1, T - 1)
+        edge_attr = compute_wind_aligned_edges(base_edge_attr, edge_index, latest_static)
 
         states = [h]
         for layer in self.mp_layers:
@@ -259,7 +260,7 @@ def explain_node_prediction(
     station_contrib = {}
     total_station_score = 0.0
     for s in systems:
-        if s.is_monitored and obs_mask[s.index, 0] > 0.5:
+        if s.is_monitored and float(obs_mask[s.index, 0].item()) > 0.5:
             score = float(node_scores[s.index].item())
             station_contrib[s.name] = score
             total_station_score += score
@@ -268,13 +269,45 @@ def explain_node_prediction(
 
     feat_scores = {}
     for i, name in enumerate(static_names):
-        feat_scores[name] = float(stat_imp[:, :, i].sum().item())
+        feat_scores[name] = float(stat_imp.select(2, i).sum().item())
     for i, name in enumerate(dynamic_names):
-        feat_scores[name] = float(dyn_imp[:, :, i].sum().item())
+        feat_scores[name] = float(dyn_imp.select(2, i).sum().item())
     total_feat = max(sum(feat_scores.values()), 1e-8)
-    feat_scores = {k: round(100.0 * v / total_feat, 1) for k, v in feat_scores.items()}
+    for k in feat_scores:
+        feat_scores[k] = round(100.0 * feat_scores[k] / total_feat, 1)
 
     T = static_seq.size(1)
     hour_scores = (stat_imp.sum(dim=(0, 2)) + dyn_imp.sum(dim=(0, 2))).tolist()
     total_hr = max(sum(hour_scores), 1e-8)
-    temporal_scores = {
+    temporal_scores = {}
+    for t in range(T):
+        if t < T - 1:
+            lbl = f"T-{T - 1 - t}h"
+        else:
+            lbl = "Now (T)"
+        temporal_scores[lbl] = round(100.0 * hour_scores[t] / total_hr, 1)
+
+    sorted_stations = dict(sorted(station_contrib.items(), key=lambda x: -x[1]))
+    sorted_features = dict(sorted(feat_scores.items(), key=lambda x: -x[1]))
+
+    return {
+        "target_name": systems[target_idx].name,
+        "predicted_aqi": round(float(target_pred.item()), 1),
+        "station_attribution_pct": sorted_stations,
+        "feature_attribution_pct": sorted_features,
+        "temporal_attribution_pct": temporal_scores,
+    }
+
+
+def aqi_category(aqi: float) -> str:
+    if aqi <= 50:
+        return "Good"
+    elif aqi <= 100:
+        return "Satisfactory"
+    elif aqi <= 200:
+        return "Moderate"
+    elif aqi <= 300:
+        return "Poor"
+    elif aqi <= 400:
+        return "Very Poor"
+    return "Severe"

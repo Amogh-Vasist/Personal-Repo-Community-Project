@@ -20,22 +20,21 @@ build_spatial_topology = v1.build_spatial_topology
 
 WAQI_TOKEN = st.secrets.get("WAQI_TOKEN", "demo")
 
-# Direct WAQI Station Slugs mapped to your 14 Bengaluru CPCB & KSPCB stations
 BENGALURU_WAQI_IDS = {
-    0: "india/bengaluru/btm-layout",  # BTM Layout (CPCB)
-    1: "india/bengaluru/bwssb-kadabesanahalli",  # BWSSB Kadabesanahalli (CPCB)
-    2: "india/bengaluru/bapuji-nagar",  # Bapuji Nagar (KSPCB)
-    3: "india/bengaluru/city-railway-station",  # City Railway Station (KSPCB)
-    4: "india/bengaluru/hebbal",  # Hebbal (KSPCB)
-    5: "india/bengaluru/hombegowda-nagar",  # Hombegowda Nagar (KSPCB)
-    6: "india/bengaluru/jayanagar-5th-block",  # Jayanagar 5th Block (KSPCB)
-    7: "india/bengaluru/jigani",  # Jigani (KSPCB)
-    8: "india/bengaluru/kasturi-nagar",  # Kasturi Nagar (KSPCB)
-    9: "india/bengaluru/peenya",  # Peenya (CPCB)
-    10: "india/bengaluru/rvce-mailasandra",  # RVCE Mailasandra (KSPCB)
-    11: "india/bengaluru/saneguravahalli",  # Saneguravahalli (KSPCB)
-    12: "india/bengaluru/shivapura-peenya",  # Shivapura Peenya (KSPCB)
-    13: "india/bengaluru/silk-board",  # Silk Board (KSPCB)
+    0: "india/bengaluru/btm-layout",
+    1: "india/bengaluru/bwssb-kadabesanahalli",
+    2: "india/bengaluru/bapuji-nagar",
+    3: "india/bengaluru/city-railway-station",
+    4: "india/bengaluru/hebbal",
+    5: "india/bengaluru/hombegowda-nagar",
+    6: "india/bengaluru/jayanagar-5th-block",
+    7: "india/bengaluru/jigani",
+    8: "india/bengaluru/kasturi-nagar",
+    9: "india/bengaluru/peenya",
+    10: "india/bengaluru/rvce-mailasandra",
+    11: "india/bengaluru/saneguravahalli",
+    12: "india/bengaluru/shivapura-peenya",
+    13: "india/bengaluru/silk-board",
 }
 
 
@@ -55,7 +54,6 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
   norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
 
-  # 1. Fetch 15-min Wind & Weather Vectors for all 20 nodes
   meteo_base = "https://open-meteo.com"
   for idx, sys in enumerate(systems):
     w_params = {
@@ -104,16 +102,18 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  # 2. Fetch Live CPCB/KSPCB Readings directly by station slug
   api_error_msg = None
+  waqi_host = "https://waqi.info"
   for idx, sys in enumerate(systems):
     if not sys.is_monitored or idx not in BENGALURU_WAQI_IDS:
       continue
 
     slug = BENGALURU_WAQI_IDS[idx]
-    feed_url = f"https://waqi.info{slug}/?token={WAQI_TOKEN}"
+    endpoint = f"{waqi_host}/feed/{slug}/"
     try:
-      feed = requests.get(feed_url, timeout=10).json()
+      feed = requests.get(
+          endpoint, params={"token": WAQI_TOKEN}, timeout=10
+      ).json()
       if feed.get("status") == "ok":
         iaqi = feed.get("data", {}).get("iaqi", {})
         overall_aqi = feed.get("data", {}).get("aqi", 0)
@@ -142,9 +142,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
       obs_mask[idx, 0] = 0.0
 
   if obs_mask.sum().item() == 0 and api_error_msg:
-    st.error(
-        f"WAQI API Diagnostic: `{api_error_msg}` — Check that `WAQI_TOKEN` in Streamlit Secrets is your valid token from aqicn.org/data-platform/token/"
-    )
+    st.error(f"WAQI API Diagnostic: `{api_error_msg}`")
 
   static_seq = torch.tensor(np.transpose(static_arr, (1, 0, 2)))
   dynamic_seq = torch.tensor(np.transpose(dynamic_arr, (1, 0, 2)))

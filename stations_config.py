@@ -1,4 +1,7 @@
-from model_core import System
+import importlib
+
+v1 = importlib.import_module("v1.0")
+System = v1.System
 
 
 def get_bengaluru_nodes():

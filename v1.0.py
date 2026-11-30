@@ -496,4 +496,6 @@ def run_streamlit_ui():
         st.bar_chart(pd.Series(explanation["temporal_attribution_pct"]))
 
 
-run_streamlit_ui()
+if __name__ == "__main__":
+  run_streamlit_ui()
+

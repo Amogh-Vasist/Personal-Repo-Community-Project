@@ -86,78 +86,46 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  # 2. Fetch Bengaluru CPCB & KSPCB stations via WAQI /map/bounds (no trailing slash!)
+  # 2. Fetch Live CPCB & KSPCB Station Telemetry via WAQI geo endpoint
   waqi_host = "https://waqi.info"
-  found_stations = []
   api_error_msg = None
 
-  try:
-    r = requests.get(
-        f"{waqi_host}/map/bounds",
-        params={"latlng": "12.70,77.40,13.20,77.85", "token": WAQI_TOKEN},
-        timeout=12,
-    )
-    if r.status_code == 200 and r.text.strip():
-      data = r.json()
-      if data.get("status") == "ok":
-        found_stations = data.get("data", [])
-      else:
-        api_error_msg = str(data.get("data"))
-    else:
-      api_error_msg = f"HTTP {r.status_code}: {r.text[:120]}"
-  except Exception as e:
-    api_error_msg = str(e)
-
-  # 3. Match discovered WAQI stations by GPS proximity (< 3.5 km) & pull @uid feed
   for idx, sys in enumerate(systems):
     if not sys.is_monitored:
       continue
 
-    best_uid = None
-    best_aqi = 0.0
-    best_dist_km = 3.5
+    geo_url = f"{waqi_host}/feed/geo:{sys.lat};{sys.lon}/"
+    try:
+      r = requests.get(geo_url, params={"token": WAQI_TOKEN}, timeout=10)
+      if r.status_code == 200 and r.text.strip():
+        feed = r.json()
+        if feed.get("status") == "ok":
+          data = feed.get("data", {})
+          iaqi = data.get("iaqi", {})
+          overall_aqi = data.get("aqi", 0)
 
-    for st_item in found_stations:
-      try:
-        st_lat = float(st_item.get("lat", 0.0))
-        st_lon = float(st_item.get("lon", 0.0))
-      except (ValueError, TypeError):
-        continue
+          pm25 = float(iaqi.get("pm25", {}).get("v", 0.0))
+          pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
+          no2 = float(iaqi.get("no2", {}).get("v", 0.0))
+          so2 = float(iaqi.get("so2", {}).get("v", 0.0))
 
-      dist_km = math.hypot(st_lat - sys.lat, st_lon - sys.lon) * 111.0
-      if dist_km < best_dist_km:
-        best_dist_km = dist_km
-        best_uid = st_item.get("uid")
-        try:
-          best_aqi = float(st_item.get("aqi", 0.0))
-        except (ValueError, TypeError):
-          best_aqi = 0.0
+          if (
+              pm25 == 0.0
+              and pm10 == 0.0
+              and isinstance(overall_aqi, (int, float))
+          ):
+            pm25 = float(overall_aqi)
 
-    if best_uid is not None:
-      if best_aqi > 0:
-        dynamic_arr[:, idx, 0] = best_aqi
-
-      try:
-        f_resp = requests.get(
-            f"{waqi_host}/feed/@{best_uid}/",
-            params={"token": WAQI_TOKEN},
-            timeout=8,
-        )
-        if f_resp.status_code == 200 and f_resp.text.strip():
-          feed = f_resp.json()
-          if feed.get("status") == "ok":
-            iaqi = feed.get("data", {}).get("iaqi", {})
-            pm25 = float(iaqi.get("pm25", {}).get("v", best_aqi))
-            pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
-            no2 = float(iaqi.get("no2", {}).get("v", 0.0))
-            so2 = float(iaqi.get("so2", {}).get("v", 0.0))
-
-            dynamic_arr[:, idx, 0] = pm25
-            dynamic_arr[:, idx, 1] = pm10
-            dynamic_arr[:, idx, 2] = no2
-            dynamic_arr[:, idx, 3] = so2
-      except Exception:
-        pass
+          dynamic_arr[:, idx, 0] = pm25
+          dynamic_arr[:, idx, 1] = pm10
+          dynamic_arr[:, idx, 2] = no2
+          dynamic_arr[:, idx, 3] = so2
+        else:
+          api_error_msg = str(feed.get("data"))
+      else:
+        api_error_msg = f"HTTP {r.status_code}"
+    except Exception as e:
+      api_error_msg = str(e)
 
   obs_mask = torch.tensor(
       [[1.0 if s.is_monitored else 0.0] for s in systems], dtype=torch.float32

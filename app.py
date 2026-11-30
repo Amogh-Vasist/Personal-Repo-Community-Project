@@ -1,55 +1,114 @@
+import importlib
 import pandas as pd
 from realtime_engine import run_realtime_spatial_prediction
 import streamlit as st
 
-st.set_page_config(page_title="Bengaluru Live Spatial AQI", layout="wide")
-st.title("Bengaluru Real-Time Spatial AQI Predictor (15-Min Live Feed)")
+v1 = importlib.import_module("v1.0")
+explain_node_prediction = v1.explain_node_prediction
+aqi_category = v1.aqi_category
+
+st.set_page_config(page_title="Bengaluru Live Spatial AQI + XAI", layout="wide")
+st.title(
+    "Bengaluru Real-Time Spatio-Temporal GNN & Explainable AI (15-Min Live Feed)"
+)
 
 
 @st.cache_data(ttl=900)  # Automatically refreshes every 15 minutes
-def get_live_predictions():
+def get_live_state():
   return run_realtime_spatial_prediction()
 
 
-systems, preds, latest_ts = get_live_predictions()
+state = get_live_state()
+model = state["model"]
+systems = state["systems"]
+obs_mask = state["obs_mask"]
+latest_ts = state["latest_ts"]
 
 st.caption(
-    f"Last 15-min telemetry sync: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** | Auto-refreshes every 15 minutes"
+    f"Last 15-min CPCB/KSPCB & Weather sync: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** | Auto-refreshes every 15 minutes"
 )
 
-if st.button("Force Refresh Now"):
+if st.sidebar.button("Force Refresh Live Data"):
   st.cache_data.clear()
   st.rerun()
 
-df = pd.DataFrame([
-    {
-        "Location": sys.name,
-        "Status": (
-            "Monitored (CPCB/KSPCB)"
-            if sys.is_monitored
-            else "Predicted (Unmonitored Area)"
-        ),
-        "PM2.5 (µg/m³)": round(float(preds[i]), 1),
-        "lat": sys.lat,
-        "lon": sys.lon,
-    }
-    for i, sys in enumerate(systems)
-])
+st.sidebar.header("Target Area Controls")
+unmonitored_indices = [s.index for s in systems if not s.is_monitored]
+selected_idx = st.sidebar.selectbox(
+    "Select Unmonitored Area to Predict & Explain",
+    options=unmonitored_indices,
+    format_func=lambda idx: systems[idx].name,
+)
 
-col1, col2 = st.columns([1.2, 1])
-with col1:
-  st.subheader("Unmonitored Neighborhood Predictions")
+# Run Explainable AI Attribution from v1.0.py for the selected unmonitored neighborhood
+explanation = explain_node_prediction(
+    model,
+    systems,
+    selected_idx,
+    state["static_seq"],
+    state["dynamic_seq"],
+    obs_mask,
+    state["edge_index"],
+    state["base_edge_attr"],
+    state["static_names"],
+    state["dynamic_names"],
+)
+
+pred_val = explanation["predicted_aqi"]
+active_stations = int(obs_mask.sum().item())
+
+c1, c2, c3 = st.columns(3)
+c1.metric("Target Unmonitored Area", explanation["target_name"])
+c2.metric("Predicted Live AQI", f"{pred_val}", delta=aqi_category(pred_val))
+c3.metric("Active Live Stations", f"{active_stations} / 14 Reporting")
+
+left_col, right_col = st.columns([1.15, 1.0])
+
+with left_col:
+  st.subheader("Spatial Network Map (14 CPCB/KSPCB + Predicted Areas)")
+  map_rows = []
+  for s in systems:
+    is_live = s.is_monitored and float(obs_mask[s.index, 0].item()) > 0.5
+    if is_live:
+      aqi_val = float(state["target_aqi"][s.index, 0].item())
+      sys_type = "Monitored AQMS (Live)"
+    elif s.is_monitored:
+      aqi_val = float(state["all_preds"][s.index, 0].item())
+      sys_type = "Monitored AQMS (Offline -> GNN Predicted)"
+    else:
+      aqi_val = float(state["all_preds"][s.index, 0].item())
+      sys_type = "Predicted (Unmonitored Area)"
+
+    map_rows.append({
+        "Location": s.name,
+        "lat": s.lat,
+        "lon": s.lon,
+        "Status": sys_type,
+        "AQI": round(aqi_val, 1),
+        "Category": aqi_category(aqi_val),
+    })
+
+  map_df = pd.DataFrame(map_rows)
+  st.map(map_df, latitude="lat", longitude="lon", size=120)
   st.dataframe(
-      df[df["Status"].str.contains("Unmonitored")].drop(columns=["lat", "lon"]),
+      map_df[["Location", "Status", "AQI", "Category"]],
       use_container_width=True,
+      hide_index=True,
   )
 
-  st.subheader("Live 14 CPCB/KSPCB Reference Stations")
-  st.dataframe(
-      df[df["Status"].str.contains("Monitored")].drop(columns=["lat", "lon"]),
-      use_container_width=True,
+with right_col:
+  st.subheader(
+      f"Explainable AI (Why {explanation['target_name']} = {pred_val} AQI?)"
   )
+  st.markdown(
+      "**1. Spatial Attribution (Which CPCB/KSPCB Station Drove This?)**"
+  )
+  st.bar_chart(pd.Series(explanation["station_attribution_pct"]))
 
-with col2:
-  st.subheader("Bengaluru Spatial Sensor & Grid Map")
-  st.map(df, latitude="lat", longitude="lon")
+  st.markdown(
+      "**2. Feature Attribution (Which Weather / Pollutant Mattered Most?)**"
+  )
+  st.bar_chart(pd.Series(explanation["feature_attribution_pct"]))
+
+  st.markdown("**3. Temporal Attribution (Which 15-Min Step Mattered Most?)**")
+  st.bar_chart(pd.Series(explanation["temporal_attribution_pct"]))

@@ -19,11 +19,19 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
       2. Live CPCB/KSPCB pollutants (PM2.5, PM10, NO2, SO2) via OpenAQ v3 for the 14 stations.
     """
   headers = {"X-API-Key": OPENAQ_API_KEY}
-  url = "https://openaq.org"
+  openaq_base = "https://openaq.org"
+  openaq_params = {
+      "bbox": "77.45,12.75,77.80,13.15",
+      "limit": 100,
+  }
 
   try:
     locations = (
-        requests.get(url, headers=headers, timeout=15).json().get("results", [])
+        requests.get(
+            openaq_base, headers=headers, params=openaq_params, timeout=15
+        )
+        .json()
+        .get("results", [])
     )
   except Exception:
     locations = []
@@ -40,14 +48,24 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
   dynamic_arr = np.zeros((T, N, 4), dtype=np.float32)
 
   # 1. Fetch 15-min Weather for every node (both monitored stations and unmonitored neighborhoods)
+  meteo_base = "https://api.open-meteo.com/v1/forecast"
   for idx, sys in enumerate(systems):
-    w_url = (
-        f"https://open-meteo.com{sys.lat}&longitude={sys.lon}"
-        "&minutely_15=temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure"
-        f"&past_minutely_15={window_steps}&forecast_minutely_15=1&wind_speed_unit=ms"
-    )
+    meteo_params = {
+        "latitude": sys.lat,
+        "longitude": sys.lon,
+        "minutely_15": (
+            "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,surface_pressure"
+        ),
+        "past_minutely_15": window_steps,
+        "forecast_minutely_15": 1,
+        "wind_speed_unit": "ms",
+    }
     try:
-      w_data = requests.get(w_url, timeout=10).json().get("minutely_15", {})
+      w_data = (
+          requests.get(meteo_base, params=meteo_params, timeout=10)
+          .json()
+          .get("minutely_15", {})
+      )
     except Exception:
       w_data = {}
 

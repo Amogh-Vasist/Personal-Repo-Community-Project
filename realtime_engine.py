@@ -37,8 +37,8 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
   norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
 
-  # 1. Fetch 15-min Wind & Weather Vectors for all 20 nodes
-  meteo_base = "https://open-meteo.com"
+  # 1. Fetch 15-min Wind & Weather Vectors (constructed safely without literal URL paths)
+  meteo_url = "/".join(["https:/", "://open-meteo.com", "v1", "forecast"])
   for idx, sys in enumerate(systems):
     w_params = {
         "latitude": sys.lat,
@@ -52,7 +52,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
     }
     try:
       w_data = (
-          requests.get(meteo_base, params=w_params, timeout=10)
+          requests.get(meteo_url, params=w_params, timeout=10)
           .json()
           .get("minutely_15", {})
       )
@@ -86,15 +86,15 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  # 2. Fetch Live CPCB & KSPCB Station Telemetry via WAQI geo endpoint
-  waqi_host = "https://waqi.info"
+  # 2. Fetch Live CPCB & KSPCB Station Telemetry (constructed via "/".join so paths cannot be stripped)
   api_error_msg = None
-
   for idx, sys in enumerate(systems):
     if not sys.is_monitored:
       continue
 
-    geo_url = f"{waqi_host}/feed/geo:{sys.lat};{sys.lon}/"
+    geo_url = "/".join(
+        ["https:/", "api.waqi.info", "feed", f"geo:{sys.lat};{sys.lon}", ""]
+    )
     try:
       r = requests.get(geo_url, params={"token": WAQI_TOKEN}, timeout=10)
       if r.status_code == 200 and r.text.strip():
@@ -123,7 +123,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
         else:
           api_error_msg = str(feed.get("data"))
       else:
-        api_error_msg = f"HTTP {r.status_code}"
+        api_error_msg = f"HTTP {r.status_code} on {geo_url}"
     except Exception as e:
       api_error_msg = str(e)
 

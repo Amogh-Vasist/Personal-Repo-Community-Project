@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
-import importlib
+import importlib.util
 import math
+import os
 import numpy as np
 import requests
 from stations_config import get_bengaluru_nodes
@@ -8,7 +9,11 @@ import streamlit as st
 import torch
 import torch.nn.functional as F
 
-v1 = importlib.import_module("v1.0")
+_v1_path = os.path.join(os.path.dirname(__file__), "v1.0.py")
+_spec = importlib.util.spec_from_file_location("v1_0", _v1_path)
+v1 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(v1)
+
 STGNNConfig = v1.STGNNConfig
 SpatioTemporalAQIGNN = v1.SpatioTemporalAQIGNN
 build_spatial_topology = v1.build_spatial_topology

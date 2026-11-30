@@ -18,23 +18,28 @@ STGNNConfig = v1.STGNNConfig
 SpatioTemporalAQIGNN = v1.SpatioTemporalAQIGNN
 build_spatial_topology = v1.build_spatial_topology
 
-WAQI_TOKEN = st.secrets["WAQI_TOKEN"]
+WAQI_TOKEN = st.secrets.get("WAQI_TOKEN", "demo")
+
+# Direct WAQI Station Slugs mapped to your 14 Bengaluru CPCB & KSPCB stations
+BENGALURU_WAQI_IDS = {
+    0: "india/bengaluru/btm-layout",  # BTM Layout (CPCB)
+    1: "india/bengaluru/bwssb-kadabesanahalli",  # BWSSB Kadabesanahalli (CPCB)
+    2: "india/bengaluru/bapuji-nagar",  # Bapuji Nagar (KSPCB)
+    3: "india/bengaluru/city-railway-station",  # City Railway Station (KSPCB)
+    4: "india/bengaluru/hebbal",  # Hebbal (KSPCB)
+    5: "india/bengaluru/hombegowda-nagar",  # Hombegowda Nagar (KSPCB)
+    6: "india/bengaluru/jayanagar-5th-block",  # Jayanagar 5th Block (KSPCB)
+    7: "india/bengaluru/jigani",  # Jigani (KSPCB)
+    8: "india/bengaluru/kasturi-nagar",  # Kasturi Nagar (KSPCB)
+    9: "india/bengaluru/peenya",  # Peenya (CPCB)
+    10: "india/bengaluru/rvce-mailasandra",  # RVCE Mailasandra (KSPCB)
+    11: "india/bengaluru/saneguravahalli",  # Saneguravahalli (KSPCB)
+    12: "india/bengaluru/shivapura-peenya",  # Shivapura Peenya (KSPCB)
+    13: "india/bengaluru/silk-board",  # Silk Board (KSPCB)
+}
 
 
 def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
-  """
-    Pulls genuine live CPCB & KSPCB station readings across Bengaluru via WAQI's
-    bounding-box + station feed API, paired with 15-min wind & weather vectors.
-    """
-  # 1. Discover all live CPCB/KSPCB stations inside Bengaluru bounding box
-  bounds_url = f"https://waqi.info{WAQI_TOKEN}"
-  try:
-    map_stations = (
-        requests.get(bounds_url, timeout=15).json().get("data", [])
-    )
-  except Exception:
-    map_stations = []
-
   now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
   now = now.replace(minute=(now.minute // 15) * 15)
   timestamps = [
@@ -50,7 +55,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
   norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
 
-  # 2. Fetch 15-min Wind & Weather Vectors for all nodes
+  # 1. Fetch 15-min Wind & Weather Vectors for all 20 nodes
   meteo_base = "https://open-meteo.com"
   for idx, sys in enumerate(systems):
     w_params = {
@@ -99,43 +104,35 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  # 3. Match each of the 14 Bengaluru CPCB/KSPCB stations to its live WAQI feed
+  # 2. Fetch Live CPCB/KSPCB Readings directly by station slug
+  api_error_msg = None
   for idx, sys in enumerate(systems):
-    if not sys.is_monitored:
+    if not sys.is_monitored or idx not in BENGALURU_WAQI_IDS:
       continue
 
-    best_uid = None
-    best_dist_km = 3.0
-    for st_info in map_stations:
-      dist_km = (
-          math.hypot(
-              float(st_info.get("lat", 0.0)) - sys.lat,
-              float(st_info.get("lon", 0.0)) - sys.lon,
-          )
-          * 111.0
-      )
-      if dist_km < best_dist_km:
-        best_dist_km = dist_km
-        best_uid = st_info.get("uid")
+    slug = BENGALURU_WAQI_IDS[idx]
+    feed_url = f"https://waqi.info{slug}/?token={WAQI_TOKEN}"
+    try:
+      feed = requests.get(feed_url, timeout=10).json()
+      if feed.get("status") == "ok":
+        iaqi = feed.get("data", {}).get("iaqi", {})
+        overall_aqi = feed.get("data", {}).get("aqi", 0)
+        pm25 = float(iaqi.get("pm25", {}).get("v", 0.0))
+        pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
+        no2 = float(iaqi.get("no2", {}).get("v", 0.0))
+        so2 = float(iaqi.get("so2", {}).get("v", 0.0))
 
-    if best_uid is not None:
-      try:
-        feed_url = f"https://waqi.info@{best_uid}/?token={WAQI_TOKEN}"
-        feed = requests.get(feed_url, timeout=10).json()
-        if feed.get("status") == "ok":
-          iaqi = feed.get("data", {}).get("iaqi", {})
-          # Convert sub-index / read reported pollutant channels
-          pm25 = float(iaqi.get("pm25", {}).get("v", 0.0))
-          pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
-          no2 = float(iaqi.get("no2", {}).get("v", 0.0))
-          so2 = float(iaqi.get("so2", {}).get("v", 0.0))
+        if pm25 == 0.0 and pm10 == 0.0 and isinstance(overall_aqi, (int, float)):
+          pm25 = float(overall_aqi)
 
-          dynamic_arr[:, idx, 0] = pm25
-          dynamic_arr[:, idx, 1] = pm10
-          dynamic_arr[:, idx, 2] = no2
-          dynamic_arr[:, idx, 3] = so2
-      except Exception:
-        pass
+        dynamic_arr[:, idx, 0] = pm25
+        dynamic_arr[:, idx, 1] = pm10
+        dynamic_arr[:, idx, 2] = no2
+        dynamic_arr[:, idx, 3] = so2
+      else:
+        api_error_msg = str(feed.get("data", "Unknown WAQI error"))
+    except Exception as e:
+      api_error_msg = str(e)
 
   obs_mask = torch.tensor(
       [[1.0 if s.is_monitored else 0.0] for s in systems], dtype=torch.float32
@@ -143,6 +140,11 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   for idx, sys in enumerate(systems):
     if sys.is_monitored and dynamic_arr[:, idx, :].sum() == 0:
       obs_mask[idx, 0] = 0.0
+
+  if obs_mask.sum().item() == 0 and api_error_msg:
+    st.error(
+        f"WAQI API Diagnostic: `{api_error_msg}` — Check that `WAQI_TOKEN` in Streamlit Secrets is your valid token from aqicn.org/data-platform/token/"
+    )
 
   static_seq = torch.tensor(np.transpose(static_arr, (1, 0, 2)))
   dynamic_seq = torch.tensor(np.transpose(dynamic_arr, (1, 0, 2)))
@@ -185,7 +187,6 @@ def run_realtime_spatial_prediction():
       dynamic_names,
   ) = fetch_live_cpcb_kspcb_bengaluru(systems)
 
-  # WAQI reports US-AQI sub-indices; take max across PM2.5 and PM10 for live station AQI
   latest_pm25 = dynamic_seq[:, -1, 0]
   latest_pm10 = dynamic_seq[:, -1, 1]
   target_aqi = torch.maximum(latest_pm25, latest_pm10).unsqueeze(-1)

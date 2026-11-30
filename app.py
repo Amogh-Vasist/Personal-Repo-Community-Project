@@ -19,9 +19,10 @@ st.title(
 )
 
 
-@st.cache_data(ttl=900)  # Automatically refreshes every 15 minutes
+@st.cache_resource(ttl=900)  # Automatically refreshes every 15 minutes
 def get_live_state():
   return run_realtime_spatial_prediction()
+
 
 
 state = get_live_state()
@@ -35,8 +36,9 @@ st.caption(
 )
 
 if st.sidebar.button("Force Refresh Live Data"):
-  st.cache_data.clear()
+  st.cache_resource.clear()
   st.rerun()
+
 
 st.sidebar.header("Target Area Controls")
 unmonitored_indices = [s.index for s in systems if not s.is_monitored]

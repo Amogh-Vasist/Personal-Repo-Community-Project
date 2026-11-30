@@ -65,10 +65,10 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
     wds = w_data.get("wind_direction_10m", [90.0] * T)[-T:]
 
     while len(temps) < T:
-      temps.insert(0, temps[0] if temps else 25.0)
-      rhs.insert(0, rhs[0] if rhs else 65.0)
-      wss.insert(0, wss[0] if wss else 2.0)
-      wds.insert(0, wds[0] if wds else 90.0)
+      temps.insert(0, temps if temps else 25.0)
+      rhs.insert(0, rhs if rhs else 65.0)
+      wss.insert(0, wss if wss else 2.0)
+      wds.insert(0, wds if wds else 90.0)
 
     for t in range(T):
       wd_rad = math.radians(wds[t])
@@ -86,26 +86,27 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  # 2. Search WAQI for all Bengaluru/Bangalore CPCB & KSPCB stations to get numeric @uid
+  # 2. Fetch Bengaluru CPCB & KSPCB stations via WAQI /map/bounds (no trailing slash!)
   waqi_host = "https://waqi.info"
   found_stations = []
   api_error_msg = None
 
-  for kw in ["bengaluru", "bangalore"]:
-    try:
-      r = requests.get(
-          f"{waqi_host}/search/",
-          params={"token": WAQI_TOKEN, "keyword": kw},
-          timeout=10,
-      )
-      if r.text.strip():
-        data = r.json()
-        if data.get("status") == "ok":
-          found_stations.extend(data.get("data", []))
-        else:
-          api_error_msg = str(data.get("data"))
-    except Exception as e:
-      api_error_msg = str(e)
+  try:
+    r = requests.get(
+        f"{waqi_host}/map/bounds",
+        params={"latlng": "12.70,77.40,13.20,77.85", "token": WAQI_TOKEN},
+        timeout=12,
+    )
+    if r.status_code == 200 and r.text.strip():
+      data = r.json()
+      if data.get("status") == "ok":
+        found_stations = data.get("data", [])
+      else:
+        api_error_msg = str(data.get("data"))
+    else:
+      api_error_msg = f"HTTP {r.status_code}: {r.text[:120]}"
+  except Exception as e:
+    api_error_msg = str(e)
 
   # 3. Match discovered WAQI stations by GPS proximity (< 3.5 km) & pull @uid feed
   for idx, sys in enumerate(systems):
@@ -117,12 +118,13 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
     best_dist_km = 3.5
 
     for st_item in found_stations:
-      geo = st_item.get("station", {}).get("geo", [])
-      if len(geo) != 2:
+      try:
+        st_lat = float(st_item.get("lat", 0.0))
+        st_lon = float(st_item.get("lon", 0.0))
+      except (ValueError, TypeError):
         continue
-      dist_km = (
-          math.hypot(float(geo[0]) - sys.lat, float(geo[1]) - sys.lon) * 111.0
-      )
+
+      dist_km = math.hypot(st_lat - sys.lat, st_lon - sys.lon) * 111.0
       if dist_km < best_dist_km:
         best_dist_km = dist_km
         best_uid = st_item.get("uid")
@@ -141,7 +143,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
             params={"token": WAQI_TOKEN},
             timeout=8,
         )
-        if f_resp.text.strip():
+        if f_resp.status_code == 200 and f_resp.text.strip():
           feed = f_resp.json()
           if feed.get("status") == "ok":
             iaqi = feed.get("data", {}).get("iaqi", {})

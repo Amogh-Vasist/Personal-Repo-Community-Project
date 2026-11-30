@@ -20,23 +20,6 @@ build_spatial_topology = v1.build_spatial_topology
 
 WAQI_TOKEN = st.secrets.get("WAQI_TOKEN", "demo")
 
-BENGALURU_WAQI_IDS = {
-    0: "india/bengaluru/btm-layout",
-    1: "india/bengaluru/bwssb-kadabesanahalli",
-    2: "india/bengaluru/bapuji-nagar",
-    3: "india/bengaluru/city-railway-station",
-    4: "india/bengaluru/hebbal",
-    5: "india/bengaluru/hombegowda-nagar",
-    6: "india/bengaluru/jayanagar-5th-block",
-    7: "india/bengaluru/jigani",
-    8: "india/bengaluru/kasturi-nagar",
-    9: "india/bengaluru/peenya",
-    10: "india/bengaluru/rvce-mailasandra",
-    11: "india/bengaluru/saneguravahalli",
-    12: "india/bengaluru/shivapura-peenya",
-    13: "india/bengaluru/silk-board",
-}
-
 
 def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -54,6 +37,7 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
   norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
   norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
 
+  # 1. Fetch 15-min Wind & Weather Vectors for all 20 nodes
   meteo_base = "https://open-meteo.com"
   for idx, sys in enumerate(systems):
     w_params = {
@@ -81,10 +65,10 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
     wds = w_data.get("wind_direction_10m", [90.0] * T)[-T:]
 
     while len(temps) < T:
-      temps.insert(0, temps if temps else 25.0)
-      rhs.insert(0, rhs if rhs else 65.0)
-      wss.insert(0, wss if wss else 2.0)
-      wds.insert(0, wds if wds else 90.0)
+      temps.insert(0, temps[0] if temps else 25.0)
+      rhs.insert(0, rhs[0] if rhs else 65.0)
+      wss.insert(0, wss[0] if wss else 2.0)
+      wds.insert(0, wds[0] if wds else 90.0)
 
     for t in range(T):
       wd_rad = math.radians(wds[t])
@@ -102,37 +86,76 @@ def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  api_error_msg = None
+  # 2. Search WAQI for all Bengaluru/Bangalore CPCB & KSPCB stations to get numeric @uid
   waqi_host = "https://waqi.info"
-  for idx, sys in enumerate(systems):
-    if not sys.is_monitored or idx not in BENGALURU_WAQI_IDS:
-      continue
+  found_stations = []
+  api_error_msg = None
 
-    slug = BENGALURU_WAQI_IDS[idx]
-    endpoint = f"{waqi_host}/feed/{slug}/"
+  for kw in ["bengaluru", "bangalore"]:
     try:
-      feed = requests.get(
-          endpoint, params={"token": WAQI_TOKEN}, timeout=10
-      ).json()
-      if feed.get("status") == "ok":
-        iaqi = feed.get("data", {}).get("iaqi", {})
-        overall_aqi = feed.get("data", {}).get("aqi", 0)
-        pm25 = float(iaqi.get("pm25", {}).get("v", 0.0))
-        pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
-        no2 = float(iaqi.get("no2", {}).get("v", 0.0))
-        so2 = float(iaqi.get("so2", {}).get("v", 0.0))
-
-        if pm25 == 0.0 and pm10 == 0.0 and isinstance(overall_aqi, (int, float)):
-          pm25 = float(overall_aqi)
-
-        dynamic_arr[:, idx, 0] = pm25
-        dynamic_arr[:, idx, 1] = pm10
-        dynamic_arr[:, idx, 2] = no2
-        dynamic_arr[:, idx, 3] = so2
-      else:
-        api_error_msg = str(feed.get("data", "Unknown WAQI error"))
+      r = requests.get(
+          f"{waqi_host}/search/",
+          params={"token": WAQI_TOKEN, "keyword": kw},
+          timeout=10,
+      )
+      if r.text.strip():
+        data = r.json()
+        if data.get("status") == "ok":
+          found_stations.extend(data.get("data", []))
+        else:
+          api_error_msg = str(data.get("data"))
     except Exception as e:
       api_error_msg = str(e)
+
+  # 3. Match discovered WAQI stations by GPS proximity (< 3.5 km) & pull @uid feed
+  for idx, sys in enumerate(systems):
+    if not sys.is_monitored:
+      continue
+
+    best_uid = None
+    best_aqi = 0.0
+    best_dist_km = 3.5
+
+    for st_item in found_stations:
+      geo = st_item.get("station", {}).get("geo", [])
+      if len(geo) != 2:
+        continue
+      dist_km = (
+          math.hypot(float(geo[0]) - sys.lat, float(geo[1]) - sys.lon) * 111.0
+      )
+      if dist_km < best_dist_km:
+        best_dist_km = dist_km
+        best_uid = st_item.get("uid")
+        try:
+          best_aqi = float(st_item.get("aqi", 0.0))
+        except (ValueError, TypeError):
+          best_aqi = 0.0
+
+    if best_uid is not None:
+      if best_aqi > 0:
+        dynamic_arr[:, idx, 0] = best_aqi
+
+      try:
+        f_resp = requests.get(
+            f"{waqi_host}/feed/@{best_uid}/",
+            params={"token": WAQI_TOKEN},
+            timeout=8,
+        )
+        if f_resp.text.strip():
+          feed = f_resp.json()
+          if feed.get("status") == "ok":
+            iaqi = feed.get("data", {}).get("iaqi", {})
+            pm25 = float(iaqi.get("pm25", {}).get("v", best_aqi))
+            pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
+            no2 = float(iaqi.get("no2", {}).get("v", 0.0))
+            so2 = float(iaqi.get("so2", {}).get("v", 0.0))
+
+            dynamic_arr[:, idx, 0] = pm25
+            dynamic_arr[:, idx, 1] = pm10
+            dynamic_arr[:, idx, 2] = no2
+            dynamic_arr[:, idx, 3] = so2
+      except Exception:
+        pass
 
   obs_mask = torch.tensor(
       [[1.0 if s.is_monitored else 0.0] for s in systems], dtype=torch.float32

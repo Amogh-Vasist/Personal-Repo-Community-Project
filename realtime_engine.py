@@ -18,27 +18,22 @@ STGNNConfig = v1.STGNNConfig
 SpatioTemporalAQIGNN = v1.SpatioTemporalAQIGNN
 build_spatial_topology = v1.build_spatial_topology
 
-OPENAQ_API_KEY = st.secrets["OPENAQ_API_KEY"]
+WAQI_TOKEN = st.secrets["WAQI_TOKEN"]
 
 
-def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
-  headers = {"X-API-Key": OPENAQ_API_KEY}
-  openaq_base = "https://openaq.org"
-  openaq_params = {
-      "bbox": "77.45,12.75,77.80,13.15",
-      "limit": 100,
-  }
-
+def fetch_live_cpcb_kspcb_bengaluru(systems, window_steps: int = 8):
+  """
+    Pulls genuine live CPCB & KSPCB station readings across Bengaluru via WAQI's
+    bounding-box + station feed API, paired with 15-min wind & weather vectors.
+    """
+  # 1. Discover all live CPCB/KSPCB stations inside Bengaluru bounding box
+  bounds_url = f"https://waqi.info{WAQI_TOKEN}"
   try:
-    locations = (
-        requests.get(
-            openaq_base, headers=headers, params=openaq_params, timeout=15
-        )
-        .json()
-        .get("results", [])
+    map_stations = (
+        requests.get(bounds_url, timeout=15).json().get("data", [])
     )
   except Exception:
-    locations = []
+    map_stations = []
 
   now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
   now = now.replace(minute=(now.minute // 15) * 15)
@@ -55,9 +50,10 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
   norm_lat = (lats - lats.mean()) / (lats.std() + 1e-6)
   norm_lon = (lons - lons.mean()) / (lons.std() + 1e-6)
 
-  meteo_base = "https://api.open-meteo.com/v1/forecast"
+  # 2. Fetch 15-min Wind & Weather Vectors for all nodes
+  meteo_base = "https://open-meteo.com"
   for idx, sys in enumerate(systems):
-    meteo_params = {
+    w_params = {
         "latitude": sys.lat,
         "longitude": sys.lon,
         "minutely_15": (
@@ -69,7 +65,7 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
     }
     try:
       w_data = (
-          requests.get(meteo_base, params=meteo_params, timeout=10)
+          requests.get(meteo_base, params=w_params, timeout=10)
           .json()
           .get("minutely_15", {})
       )
@@ -82,15 +78,15 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
     wds = w_data.get("wind_direction_10m", [90.0] * T)[-T:]
 
     while len(temps) < T:
-      temps.insert(0, temps[0] if temps else 25.0)
-      rhs.insert(0, rhs[0] if rhs else 65.0)
-      wss.insert(0, wss[0] if wss else 2.0)
-      wds.insert(0, wds[0] if wds else 90.0)
+      temps.insert(0, temps if temps else 25.0)
+      rhs.insert(0, rhs if rhs else 65.0)
+      wss.insert(0, wss if wss else 2.0)
+      wds.insert(0, wds if wds else 90.0)
 
     for t in range(T):
       wd_rad = math.radians(wds[t])
-      wind_u = -wss[t] * math.sin(wd_rad)  # Index 2
-      wind_v = -wss[t] * math.cos(wd_rad)  # Index 3
+      wind_u = -wss[t] * math.sin(wd_rad)
+      wind_v = -wss[t] * math.cos(wd_rad)
       frac_hr = timestamps[t].hour + timestamps[t].minute / 60.0
 
       static_arr[t, idx] = [
@@ -103,33 +99,43 @@ def fetch_live_openaq_bengaluru(systems, window_steps: int = 8):
           math.sin(2 * math.pi * frac_hr / 24.0),
       ]
 
-  param_map = {"pm25": 0, "pm10": 1, "no2": 2, "so2": 3}
+  # 3. Match each of the 14 Bengaluru CPCB/KSPCB stations to its live WAQI feed
   for idx, sys in enumerate(systems):
     if not sys.is_monitored:
       continue
 
-    best_loc = None
-    best_dist_km = 2.5
-    for loc in locations:
-      coords = loc.get("coordinates", {})
+    best_uid = None
+    best_dist_km = 3.0
+    for st_info in map_stations:
       dist_km = (
           math.hypot(
-              coords.get("latitude", 0.0) - sys.lat,
-              coords.get("longitude", 0.0) - sys.lon,
+              float(st_info.get("lat", 0.0)) - sys.lat,
+              float(st_info.get("lon", 0.0)) - sys.lon,
           )
           * 111.0
       )
       if dist_km < best_dist_km:
         best_dist_km = dist_km
-        best_loc = loc
+        best_uid = st_info.get("uid")
 
-    if best_loc:
-      for sensor in best_loc.get("sensors", []):
-        p_name = sensor.get("parameter", {}).get("name")
-        if p_name in param_map:
-          val = sensor.get("latest", {}).get("value")
-          if val is not None and float(val) >= 0:
-            dynamic_arr[:, idx, param_map[p_name]] = float(val)
+    if best_uid is not None:
+      try:
+        feed_url = f"https://waqi.info@{best_uid}/?token={WAQI_TOKEN}"
+        feed = requests.get(feed_url, timeout=10).json()
+        if feed.get("status") == "ok":
+          iaqi = feed.get("data", {}).get("iaqi", {})
+          # Convert sub-index / read reported pollutant channels
+          pm25 = float(iaqi.get("pm25", {}).get("v", 0.0))
+          pm10 = float(iaqi.get("pm10", {}).get("v", 0.0))
+          no2 = float(iaqi.get("no2", {}).get("v", 0.0))
+          so2 = float(iaqi.get("so2", {}).get("v", 0.0))
+
+          dynamic_arr[:, idx, 0] = pm25
+          dynamic_arr[:, idx, 1] = pm10
+          dynamic_arr[:, idx, 2] = no2
+          dynamic_arr[:, idx, 3] = so2
+      except Exception:
+        pass
 
   obs_mask = torch.tensor(
       [[1.0 if s.is_monitored else 0.0] for s in systems], dtype=torch.float32
@@ -177,13 +183,12 @@ def run_realtime_spatial_prediction():
       latest_ts,
       static_names,
       dynamic_names,
-  ) = fetch_live_openaq_bengaluru(systems)
+  ) = fetch_live_cpcb_kspcb_bengaluru(systems)
 
+  # WAQI reports US-AQI sub-indices; take max across PM2.5 and PM10 for live station AQI
   latest_pm25 = dynamic_seq[:, -1, 0]
   latest_pm10 = dynamic_seq[:, -1, 1]
-  target_aqi = torch.maximum(latest_pm25 * 1.65, latest_pm10 * 1.0).unsqueeze(
-      -1
-  )
+  target_aqi = torch.maximum(latest_pm25, latest_pm10).unsqueeze(-1)
 
   cfg = STGNNConfig(
       static_dim=len(static_names), dynamic_dim=len(dynamic_names)

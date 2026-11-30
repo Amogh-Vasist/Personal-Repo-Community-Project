@@ -1,11 +1,17 @@
-import importlib
+import importlib.util
+import os
 import pandas as pd
 from realtime_engine import run_realtime_spatial_prediction
 import streamlit as st
 
-v1 = importlib.import_module("v1.0")
+_v1_path = os.path.join(os.path.dirname(__file__), "v1.0.py")
+_spec = importlib.util.spec_from_file_location("v1_0", _v1_path)
+v1 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(v1)
+
 explain_node_prediction = v1.explain_node_prediction
 aqi_category = v1.aqi_category
+
 
 st.set_page_config(page_title="Bengaluru Live Spatial AQI + XAI", layout="wide")
 st.title(

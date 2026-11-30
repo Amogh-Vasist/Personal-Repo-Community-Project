@@ -1,8 +1,12 @@
-import importlib
+import importlib.util
+import os
 
-v1 = importlib.import_module("v1.0")
+_v1_path = os.path.join(os.path.dirname(__file__), "v1.0.py")
+_spec = importlib.util.spec_from_file_location("v1_0", _v1_path)
+v1 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(v1)
+
 System = v1.System
-
 
 def get_bengaluru_nodes():
   # 14 Monitored CPCB & KSPCB Stations in Bengaluru

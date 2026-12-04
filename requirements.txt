@@ -1,6 +1,6 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch
+torch>=2.2
 numpy
-pandas
+pandas>=2.0
 requests
-streamlit
+streamlit>=1.40

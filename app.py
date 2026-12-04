@@ -1,122 +1,107 @@
-import importlib.util
+import json
 import os
+
+import numpy as np
 import pandas as pd
-from realtime_engine import run_realtime_spatial_prediction
 import streamlit as st
 
-_v1_path = os.path.join(os.path.dirname(__file__), "v1.0.py")
-_spec = importlib.util.spec_from_file_location("v1_0", _v1_path)
-v1 = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(v1)
+from aqi_data import aqi_category, aqi_from_pm, aqi_subindices
+from realtime_engine import run_realtime_spatial_prediction
+from stgnn import explain
 
-explain_node_prediction = v1.explain_node_prediction
-aqi_category = v1.aqi_category
+st.set_page_config(page_title="Bengaluru Spatial AQI (ST-GNN)", layout="wide")
+st.title("Bengaluru Spatio-Temporal GNN: AQI at Unmonitored Areas")
 
-
-st.set_page_config(page_title="Bengaluru Live Spatial AQI + XAI", layout="wide")
-st.title(
-    "Bengaluru Real-Time Spatio-Temporal GNN & Explainable AI (15-Min Live Feed)"
-)
+COLORS = {"Good": "#00b050", "Satisfactory": "#92d050", "Moderate": "#ffd966", "Poor": "#ff9900",
+          "Very Poor": "#ff0000", "Severe": "#990000", "n/a": "#999999"}
 
 
-@st.cache_resource(ttl=900)  # Automatically refreshes every 15 minutes
-def get_live_state():
-  return run_realtime_spatial_prediction()
+def _token() -> str:
+    try:
+        return st.secrets["DATA_GOV_API_KEY"]
+    except Exception:                                   # no secrets.toml
+        return os.environ.get("DATA_GOV_API_KEY", "")
 
 
-
-state = get_live_state()
-model = state["model"]
-systems = state["systems"]
-obs_mask = state["obs_mask"]
-latest_ts = state["latest_ts"]
-
-st.caption(
-    f"Last 15-min CPCB/KSPCB & Weather sync: **{latest_ts.strftime('%Y-%m-%d %H:%M UTC')}** | Auto-refreshes every 15 minutes"
-)
-
-if st.sidebar.button("Force Refresh Live Data"):
-  st.cache_resource.clear()
-  st.rerun()
+@st.cache_resource(ttl=900, show_spinner="Fetching live data and running the model ...")
+def get_state(token: str):
+    return run_realtime_spatial_prediction(token)
 
 
-st.sidebar.header("Target Area Controls")
-unmonitored_indices = [s.index for s in systems if not s.is_monitored]
-selected_idx = st.sidebar.selectbox(
-    "Select Unmonitored Area to Predict & Explain",
-    options=unmonitored_indices,
-    format_func=lambda idx: systems[idx].name,
-)
+token = _token()
+if not token:
+    st.error("Set DATA_GOV_API_KEY (st.secrets or environment): your personal data.gov.in API key.")
+    st.stop()
+try:
+    S = get_state(token)
+except FileNotFoundError as e:
+    st.error(str(e))
+    st.stop()
 
-# Run Explainable AI Attribution from v1.0.py for the selected unmonitored neighborhood
-explanation = explain_node_prediction(
-    model,
-    systems,
-    selected_idx,
-    state["static_seq"],
-    state["dynamic_seq"],
-    obs_mask,
-    state["edge_index"],
-    state["base_edge_attr"],
-    state["static_names"],
-    state["dynamic_names"],
-)
+systems, win, mean, std, obs = S["systems"], S["win"], S["pred_mean"], S["pred_std"], S["obs"]
+mode = S["value_mode"]
+n_mon = sum(s.is_monitored for s in systems)
+n_fresh = int(sum(S["fresh"][s.index] for s in systems if s.is_monitored))
 
-pred_val = explanation["predicted_aqi"]
-active_stations = int(obs_mask.sum().item())
+st.caption(f"Window ends {S['grid'][-1]:%Y-%m-%d %H:%M} UTC | hourly data, refreshed every 15 min | value mode: {mode}")
+if st.sidebar.button("Force refresh"):
+    st.cache_resource.clear()
+    st.rerun()
+if n_fresh < 6:
+    st.warning(f"Only {n_fresh}/{n_mon} stations reported in the last 3 hours - estimates are low-confidence.")
+if np.mean([S["coverage"][s.index] for s in systems if s.is_monitored]) < 0.5:
+    st.warning("The 24h history store is still filling (mean station coverage < 50%). "
+               "Run `python realtime_engine.py` in the background, or backfill the store.")
+for n in S["notes"]:
+    st.sidebar.caption(f"Data note: {n}")
+
+st.sidebar.header("Target area")
+unmon = [s.index for s in systems if not s.is_monitored]
+sel = st.sidebar.selectbox("Unmonitored area", unmon, format_func=lambda i: systems[i].name)
+
+p25, p10 = mean[sel, 2], mean[sel, 3]
+aqi = float(aqi_from_pm(p25, p10, mode))
+lo = float(aqi_from_pm(max(p25 - std[sel, 2], 0), max(p10 - std[sel, 3], 0), mode))
+hi = float(aqi_from_pm(p25 + std[sel, 2], p10 + std[sel, 3], mode))
+a25, a10 = aqi_subindices(p25, p10, mode)
+out_col = 2 if a25 >= a10 else 3                       # explain the dominant pollutant's head
 
 c1, c2, c3 = st.columns(3)
-c1.metric("Target Unmonitored Area", explanation["target_name"])
-c2.metric("Predicted Live AQI", f"{pred_val}", delta=aqi_category(pred_val))
-c3.metric("Active Live Stations", f"{active_stations} / 14 Reporting")
+c1.metric("Target area", systems[sel].name)
+c2.metric("Estimated 24h AQI", f"{aqi:.0f}", delta=aqi_category(aqi), delta_color="off")
+c3.metric("Stations reporting (last 3h)", f"{n_fresh} / {n_mon}")
+st.caption(f"Model spread (MC-dropout) {lo:.0f}-{hi:.0f}. PM2.5 ~{p25:.0f}, PM10 ~{p10:.0f}. "
+           "The spread flags model uncertainty; it is not a calibrated confidence interval.")
 
-left_col, right_col = st.columns([1.15, 1.0])
+left, right = st.columns([1.15, 1.0])
+with left:
+    st.subheader("Network map")
+    rows = []
+    for s in systems:
+        if s.is_monitored and np.isfinite(S["obs_aqi"][s.index]):
+            v, kind = float(S["obs_aqi"][s.index]), "Monitored (observed 24h)"
+        elif s.is_monitored:
+            v, kind = float(aqi_from_pm(mean[s.index, 2], mean[s.index, 3], mode)), "Monitored, no recent data (model estimate)"
+        else:
+            v, kind = float(aqi_from_pm(mean[s.index, 2], mean[s.index, 3], mode)), "Unmonitored (model estimate)"
+        rows.append({"Location": s.name, "lat": s.lat, "lon": s.lon, "Status": kind, "AQI": round(v),
+                     "Category": aqi_category(v), "color": COLORS[aqi_category(v)]})
+    df = pd.DataFrame(rows)
+    st.map(df, latitude="lat", longitude="lon", color="color", size=120)
+    st.dataframe(df[["Location", "Status", "AQI", "Category"]], use_container_width=True, hide_index=True)
 
-with left_col:
-  st.subheader("Spatial Network Map (14 CPCB/KSPCB + Predicted Areas)")
-  map_rows = []
-  for s in systems:
-    is_live = s.is_monitored and float(obs_mask[s.index, 0].item()) > 0.5
-    if is_live:
-      aqi_val = float(state["target_aqi"][s.index, 0].item())
-      sys_type = "Monitored AQMS (Live)"
-    elif s.is_monitored:
-      aqi_val = float(state["all_preds"][s.index, 0].item())
-      sys_type = "Monitored AQMS (Offline -> GNN Predicted)"
-    else:
-      aqi_val = float(state["all_preds"][s.index, 0].item())
-      sys_type = "Predicted (Unmonitored Area)"
+with right:
+    st.subheader(f"Why {systems[sel].name}?")
+    ex = explain(S["bundle"]["model"], systems, sel, win, S["edge_index"], S["edge_attr"], out_col)
+    st.caption("Integrated-gradients on standardised inputs, for the dominant pollutant "
+               f"({'PM2.5' if out_col == 2 else 'PM10'} 24h). Explains the model, not the atmosphere.")
+    st.markdown("**1. Which stations' readings mattered**")
+    st.bar_chart(pd.Series(ex["station_attribution_pct"]))
+    st.markdown("**2. Which inputs mattered**")
+    st.bar_chart(pd.Series(ex["feature_attribution_pct"]))
+    st.markdown("**3. Which hours mattered**")
+    st.bar_chart(pd.Series(ex["temporal_attribution_pct"]))
 
-    map_rows.append({
-        "Location": s.name,
-        "lat": s.lat,
-        "lon": s.lon,
-        "Status": sys_type,
-        "AQI": round(aqi_val, 1),
-        "Category": aqi_category(aqi_val),
-    })
-
-  map_df = pd.DataFrame(map_rows)
-  st.map(map_df, latitude="lat", longitude="lon", size=120)
-  st.dataframe(
-      map_df[["Location", "Status", "AQI", "Category"]],
-      use_container_width=True,
-      hide_index=True,
-  )
-
-with right_col:
-  st.subheader(
-      f"Explainable AI (Why {explanation['target_name']} = {pred_val} AQI?)"
-  )
-  st.markdown(
-      "**1. Spatial Attribution (Which CPCB/KSPCB Station Drove This?)**"
-  )
-  st.bar_chart(pd.Series(explanation["station_attribution_pct"]))
-
-  st.markdown(
-      "**2. Feature Attribution (Which Weather / Pollutant Mattered Most?)**"
-  )
-  st.bar_chart(pd.Series(explanation["feature_attribution_pct"]))
-
-  st.markdown("**3. Temporal Attribution (Which 15-Min Step Mattered Most?)**")
-  st.bar_chart(pd.Series(explanation["temporal_attribution_pct"]))
+if os.path.exists("train_report.json"):
+    with st.expander("Validation report (from train.py)"):
+        st.json(json.load(open("train_report.json")))
